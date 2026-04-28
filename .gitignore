@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+downloads/
+download_result.json
+release_notes.md
+urls.txt
+.DS_Store
+

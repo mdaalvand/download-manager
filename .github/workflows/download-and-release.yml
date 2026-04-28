@@ -1,0 +1,145 @@
+name: Download And Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      download_urls:
+        description: "Direct download URLs, one per line"
+        required: true
+        type: string
+      release_name:
+        description: "Optional custom release title"
+        required: false
+        default: ""
+        type: string
+      output_dir:
+        description: "Output directory"
+        required: false
+        default: downloads
+        type: string
+      timeout:
+        description: "Download timeout in seconds"
+        required: false
+        default: "120"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  download:
+    runs-on: ubuntu-latest
+    env:
+      DOWNLOAD_URLS: ${{ github.event.inputs.download_urls }}
+      RELEASE_NAME_INPUT: ${{ github.event.inputs.release_name || '' }}
+      OUTPUT_DIR: ${{ github.event.inputs.output_dir || 'downloads' }}
+      DOWNLOAD_TIMEOUT: ${{ github.event.inputs.timeout || '120' }}
+      RELEASE_TAG: download-manager-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+
+      - name: Install package
+        run: |
+          python -m pip install --upgrade pip
+          pip install .
+
+      - name: Set Release Name
+        id: release_meta
+        run: |
+          set -euo pipefail
+          release_stamp="$(date -u +'%Y-%m-%d %H-%M-%S UTC')"
+          custom_release_name="${RELEASE_NAME_INPUT}"
+          if [ -n "$custom_release_name" ]; then
+            release_name="${release_stamp} - ${custom_release_name}"
+          else
+            release_name="${release_stamp} - Download Manager"
+          fi
+          echo "release_name=${release_name}" >> "$GITHUB_OUTPUT"
+
+      - name: Download files
+        id: download
+        shell: bash
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$DOWNLOAD_URLS" > urls.txt
+          set +e
+          download-manager --urls-file urls.txt --output-dir "$OUTPUT_DIR" --timeout "$DOWNLOAD_TIMEOUT" --json \
+            > >(tee command-output.log) \
+            2> >(tee command-stderr.log >&2)
+          exit_code=$?
+          set -e
+          echo "exit_code=$exit_code" >> "$GITHUB_OUTPUT"
+
+      - name: Build Release Notes
+        if: always()
+        shell: bash
+        env:
+          OUTPUT_DIR_ENV: ${{ env.OUTPUT_DIR }}
+          EXIT_CODE: ${{ steps.download.outputs.exit_code }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          result = json.loads(Path("download_result.json").read_text(encoding="utf-8")) if Path("download_result.json").exists() else {}
+          output_dir = Path(os.getenv("OUTPUT_DIR_ENV", "downloads"))
+          exit_code = os.getenv("EXIT_CODE", "")
+
+          asset_rows = ["| File | Size (MB) |", "|---|---|"]
+          if output_dir.exists():
+              for file in sorted(output_dir.rglob("*")):
+                  if file.is_file() and file.stat().st_size > 0:
+                      asset_rows.append(f"| {file.relative_to(output_dir)} | {file.stat().st_size / (1024 * 1024):.2f} |")
+          if len(asset_rows) == 2:
+              asset_rows.append("| (no files) | 0.00 |")
+
+          summary = [
+              "# Download Manager Result",
+              "",
+              f"- Command exit code: `{exit_code}`",
+              f"- Succeeded: **{len(result.get('succeeded', []))}**",
+              f"- Failed: **{len(result.get('failed', []))}**",
+              "",
+              "## Release Assets",
+              "",
+              *asset_rows,
+              "",
+              "## Logs",
+              "",
+              "- `command-output.log`",
+              "- `command-stderr.log`",
+              "- `download_result.json`",
+          ]
+          Path("release_notes.md").write_text("\n".join(summary) + "\n", encoding="utf-8")
+          PY
+
+      - name: Create Release
+        if: always()
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: ${{ steps.release_meta.outputs.release_name }}
+          body_path: release_notes.md
+          fail_on_unmatched_files: false
+          files: |
+            ${{ env.OUTPUT_DIR }}/**
+            command-output.log
+            command-stderr.log
+            download_result.json
+            release_notes.md
+
+      - name: Fail Job If Download Failed
+        if: always() && steps.download.outputs.exit_code != '0'
+        run: |
+          echo "download command failed with exit code ${{ steps.download.outputs.exit_code }}"
+          exit 1
+
