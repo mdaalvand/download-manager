@@ -122,6 +122,31 @@ jobs:
           Path("release_notes.md").write_text("\n".join(summary) + "\n", encoding="utf-8")
           PY
 
+      - name: Prune Empty Release Files
+        if: always()
+        shell: bash
+        env:
+          OUTPUT_DIR_ENV: ${{ env.OUTPUT_DIR }}
+        run: |
+          set -euo pipefail
+          output_dir="${OUTPUT_DIR_ENV}"
+
+          if [ -d "$output_dir" ]; then
+            find "$output_dir" -type f -size 0 -delete
+          fi
+
+          if [ -f command-output.log ] && [ ! -s command-output.log ]; then
+            printf '%s\n' "download-manager produced no stdout output." > command-output.log
+          fi
+
+          if [ -f command-stderr.log ] && [ ! -s command-stderr.log ]; then
+            rm -f command-stderr.log
+          fi
+
+          if [ -f download_result.json ] && [ ! -s download_result.json ]; then
+            printf '%s\n' '{}' > download_result.json
+          fi
+
       - name: Create Release
         if: always()
         uses: softprops/action-gh-release@v3
@@ -142,4 +167,3 @@ jobs:
         run: |
           echo "download command failed with exit code ${{ steps.download.outputs.exit_code }}"
           exit 1
-
